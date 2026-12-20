@@ -1,0 +1,46 @@
+[project]
+name = "devflow-api"
+version = "0.1.0"
+description = "DevFlow AI autonomous software engineering platform backend"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.8.0",
+    "pydantic-settings>=2.4.0",
+    "sqlalchemy>=2.0.32",
+    "alembic>=1.13.2",
+    "psycopg[binary]>=3.2.0",
+    "redis>=5.0.8",
+    "cryptography>=43.0.0",
+    "pyjwt>=2.9.0",
+    "httpx>=0.27.0",
+    "litellm>=1.48.0",
+    "langgraph>=0.2.20",
+    "langchain-core>=0.3.0",
+    "python-multipart>=0.0.9",
+    "structlog>=24.4.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.6.0",
+]
+observability = [
+    "langfuse>=2.50.0",
+]
+
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

@@ -1,0 +1,17 @@
+{
+  "benchmark_suite": "devflow-core-v1",
+  "cases": [
+    {
+      "id": "bugfix-pagination-off-by-one",
+      "repo_path": "benchmarks/sample_repo",
+      "task_type": "bug_fix",
+      "title": "Fix off-by-one error in paginate()",
+      "description": "paginate(items, page=1, page_size=5) skips index 0 and returns items starting from index 1.",
+      "test_command": "pytest -q",
+      "acceptance_criteria": [
+        "page=1 returns the first page_size items starting at index 0",
+        "page=2 returns the next slice without gaps or overlap"
+      ]
+    }
+  ]
+}
