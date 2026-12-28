@@ -34,6 +34,7 @@ import {
 import { apiFetch, getToken, setToken, API_BASE } from "@/lib/api";
 import { WorkflowGraph } from "@/components/WorkflowGraph";
 import { DiffViewer } from "@/components/DiffViewer";
+import { RepoBrowser } from "@/components/RepoBrowser";
 
 type View =
   | "dashboard"
@@ -216,6 +217,13 @@ export default function HomePage() {
     execution_mode: "supervised",
   });
   const [settingsForm, setSettingsForm] = useState<any>({});
+  const [githubPromptOpen, setGithubPromptOpen] = useState(false);
+  const [inlineGithubToken, setInlineGithubToken] = useState("");
+  const [dismissedGithubPrompt, setDismissedGithubPrompt] = useState<Record<string, boolean>>({});
+  const [githubBusy, setGithubBusy] = useState(false);
+  const [browsingRepoId, setBrowsingRepoId] = useState<string | null>(null);
+  const [scanningRepoId, setScanningRepoId] = useState<string | null>(null);
+  const [scanResult, setScanResult] = useState<any | null>(null);
 
   useEffect(() => {
     setAuthed(Boolean(getToken()));
@@ -250,6 +258,12 @@ export default function HomePage() {
   const workspaceQuery = useQuery({
     queryKey: ["workspace"],
     queryFn: () => apiFetch("/workspaces/current"),
+    enabled: authed,
+  });
+
+  const githubStatusQuery = useQuery({
+    queryKey: ["github-status"],
+    queryFn: () => apiFetch<{ linked: boolean; username: string | null; error: string | null }>("/github/status"),
     enabled: authed,
   });
 
@@ -376,9 +390,74 @@ export default function HomePage() {
         github_token: "",
       });
       qc.invalidateQueries({ queryKey: ["workspace"] });
+      qc.invalidateQueries({ queryKey: ["github-status"] });
       notify("Workspace settings saved securely.");
     } catch (err: any) {
       notify(`Error: ${err.message}`);
+    }
+  }
+
+  async function handleScanRepo(repoId: string) {
+    setScanningRepoId(repoId);
+    setScanResult(null);
+    try {
+      const res = await apiFetch<any>(`/repositories/${repoId}/scan`, { method: "POST" });
+      setScanResult(res);
+      qc.invalidateQueries({ queryKey: ["repositories"] });
+      notify(res.passed ? "Scan complete — no errors found!" : "Scan complete — errors detected.");
+    } catch (err: any) {
+      notify(`Scan error: ${err.message}`);
+    } finally {
+      setScanningRepoId(null);
+    }
+  }
+
+  function handleFixFromScan(result: any) {
+    const combinedOutput = `${result.stdout || ""}\n${result.stderr || ""}`.trim().slice(0, 6000);
+    setTaskForm({
+      ...taskForm,
+      repository_id: result.repository_id,
+      title: `Fix failing checks in ${result.repository_name}`,
+      description: `Automated scan detected failures when running \`${result.command}\` (exit ${result.exit_code}, category: ${result.failure_category || "error"}).\n\nFix the root cause with minimal changes so the test suite passes.\n\nScan output:\n\`\`\`\n${combinedOutput}\n\`\`\``,
+      task_type: "bug_fix",
+      priority: "high",
+    });
+    setView("new-task");
+  }
+
+  async function handlePushToGitHub(taskId: string, tokenToSave?: string) {
+    setGithubBusy(true);
+    try {
+      if (tokenToSave && tokenToSave.trim()) {
+        await apiFetch("/workspaces/current", {
+          method: "PUT",
+          body: JSON.stringify({ github_token: tokenToSave.trim() }),
+        });
+        setInlineGithubToken("");
+        qc.invalidateQueries({ queryKey: ["workspace"] });
+        qc.invalidateQueries({ queryKey: ["github-status"] });
+      }
+      const res = await apiFetch<any>(`/tasks/${taskId}/pull-request`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      setGithubPromptOpen(false);
+      qc.invalidateQueries({ queryKey: ["task", selectedTaskId] });
+      qc.invalidateQueries({ queryKey: ["tasks"] });
+      qc.invalidateQueries({ queryKey: ["overview"] });
+      if (res.status === "open") {
+        notify(`Pull Request #${res.pr_number} opened on GitHub!`);
+      } else if (res.status === "branch_pushed") {
+        notify(`Branch ${res.branch_name} pushed to your GitHub repo!`);
+      } else if (res.error_message) {
+        notify(`GitHub error: ${res.error_message}`);
+      } else {
+        notify("Branch created locally.");
+      }
+    } catch (err: any) {
+      notify(`Error: ${err.message}`);
+    } finally {
+      setGithubBusy(false);
     }
   }
 
@@ -392,6 +471,30 @@ export default function HomePage() {
       qc.invalidateQueries({ queryKey: ["task", selectedTaskId] });
       qc.invalidateQueries({ queryKey: ["tasks"] });
       qc.invalidateQueries({ queryKey: ["overview"] });
+    } catch (err: any) {
+      notify(`Error: ${err.message}`);
+    }
+  }
+
+  async function downloadPatch(taskId: string) {
+    try {
+      const token = getToken();
+      const res = await fetch(`${API_BASE}/tasks/${taskId}/patch`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        throw new Error(text || `Download failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `devflow-${taskId.slice(0, 8)}.patch`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
     } catch (err: any) {
       notify(`Error: ${err.message}`);
     }
@@ -633,13 +736,28 @@ export default function HomePage() {
                         <span>{r.source_type}</span>
                       </div>
                     </div>
-                    <button
-                      onClick={() => taskAction(`/repositories/${r.id}/index`, undefined, "Repository re-indexed.")}
-                      className="rounded border border-slate-700 p-1.5 text-slate-400 hover:text-white"
-                      title="Re-index"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                    </button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        disabled={scanningRepoId === r.id}
+                        onClick={() => handleScanRepo(r.id)}
+                        className="rounded border border-amber-700/70 bg-amber-950/60 px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-900/60 disabled:opacity-50"
+                      >
+                        {scanningRepoId === r.id ? "Scanning..." : "Scan for Errors"}
+                      </button>
+                      <button
+                        onClick={() => setBrowsingRepoId(browsingRepoId === r.id ? null : r.id)}
+                        className="rounded border border-blue-700/70 bg-blue-950/60 px-2.5 py-1 text-[11px] font-medium text-blue-300 hover:bg-blue-900/60"
+                      >
+                        {browsingRepoId === r.id ? "Hide Files" : "Browse Files"}
+                      </button>
+                      <button
+                        onClick={() => taskAction(`/repositories/${r.id}/index`, undefined, "Repository re-indexed.")}
+                        className="rounded border border-slate-700 p-1.5 text-slate-400 hover:text-white"
+                        title="Re-index"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
                   <div className="mt-4 flex flex-wrap gap-2 text-[11px]">
                     {r.primary_language && (
@@ -666,6 +784,62 @@ export default function HomePage() {
                 </div>
               ))}
             </div>
+
+            {scanResult && (
+              <div
+                className={`rounded-xl border p-5 text-xs ${
+                  scanResult.passed
+                    ? "border-emerald-800/80 bg-emerald-950/30"
+                    : "border-rose-800/80 bg-rose-950/30"
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                      {scanResult.passed ? (
+                        <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                      ) : (
+                        <XCircle className="h-4 w-4 text-rose-400" />
+                      )}
+                      <span>Error Scan: {scanResult.repository_name}</span>
+                    </div>
+                    <div className="mt-1 text-slate-300">{scanResult.summary}</div>
+                    <div className="mt-1 font-mono text-[11px] text-slate-400">
+                      {scanResult.command} · {scanResult.sandbox_mode} · {scanResult.duration_ms}ms · {scanResult.tests_passed} passed, {scanResult.tests_failed} failed
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {!scanResult.passed && (
+                      <button
+                        onClick={() => handleFixFromScan(scanResult)}
+                        className="rounded-lg bg-blue-600 px-3 py-1.5 font-medium text-white hover:bg-blue-500"
+                      >
+                        Fix with DevFlow AI
+                      </button>
+                    )}
+                    <button
+                      onClick={() => setScanResult(null)}
+                      className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-slate-300 hover:bg-slate-800"
+                    >
+                      Close
+                    </button>
+                  </div>
+                </div>
+                {(scanResult.stdout || scanResult.stderr) && (
+                  <pre className="mt-3 max-h-60 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
+                    {scanResult.stdout}
+                    {scanResult.stderr}
+                  </pre>
+                )}
+              </div>
+            )}
+
+            {browsingRepoId && repos.find((r) => r.id === browsingRepoId) && (
+              <RepoBrowser
+                repo={repos.find((r) => r.id === browsingRepoId)}
+                onClose={() => setBrowsingRepoId(null)}
+              />
+            )}
           </div>
         )}
 
@@ -820,22 +994,34 @@ export default function HomePage() {
                 )}
                 {detail.task.status === "completed" && (
                   <button
-                    onClick={() =>
-                      taskAction(`/tasks/${detail.task.id}/pull-request`, {}, "Branch / PR operation recorded.")
-                    }
+                    onClick={() => setGithubPromptOpen(true)}
                     className="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
                   >
-                    <GitPullRequest className="h-3.5 w-3.5" /> Create Branch / PR
+                    <GitPullRequest className="h-3.5 w-3.5" /> Update GitHub / PR
                   </button>
                 )}
                 {detail.final_patch && (
-                  <a
-                    href={`${API_BASE}/tasks/${detail.task.id}/patch`}
-                    target="_blank"
+                  <button
+                    type="button"
+                    onClick={() => downloadPatch(detail.task.id)}
                     className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
                   >
                     Download Patch
-                  </a>
+                  </button>
+                )}
+                {detail.task.status === "failed" && (
+                  <button
+                    onClick={() =>
+                      taskAction(
+                        `/tasks/${detail.task.id}/resume`,
+                        undefined,
+                        `Resuming task from '${detail.task.current_stage}'...`
+                      )
+                    }
+                    className="flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" /> Resume from {detail.task.current_stage}
+                  </button>
                 )}
                 {["running", "queued", "awaiting_plan_approval"].includes(detail.task.status) && (
                   <button
@@ -853,6 +1039,110 @@ export default function HomePage() {
                 <span className="font-semibold">Error:</span> {detail.task.error_message}
               </div>
             )}
+
+            {/* GitHub update prompt after task completion */}
+            {detail.task.status === "completed" &&
+              (detail.pull_requests || []).some((p: any) => p.pr_url) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-800 bg-emerald-950/40 p-3 text-xs text-emerald-200">
+                  <span>
+                    GitHub updated on branch{" "}
+                    <span className="font-mono font-semibold">
+                      {(detail.pull_requests || []).find((p: any) => p.pr_url)?.branch_name}
+                    </span>
+                  </span>
+                  <a
+                    href={(detail.pull_requests || []).find((p: any) => p.pr_url)?.pr_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="rounded bg-emerald-700 px-2.5 py-1 font-medium text-white hover:bg-emerald-600"
+                  >
+                    View on GitHub →
+                  </a>
+                </div>
+              )}
+
+            {detail.task.status === "completed" &&
+              (githubPromptOpen ||
+                (!dismissedGithubPrompt[detail.task.id] &&
+                  !(detail.pull_requests || []).some((p: any) => p.pr_url))) && (
+                <div className="rounded-xl border border-indigo-700/70 bg-indigo-950/40 p-4 text-xs">
+                  {githubStatusQuery.data?.linked || workspaceQuery.data?.has_github_token ? (
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="text-sm font-semibold text-white">
+                          Update your GitHub with these changes?
+                        </div>
+                        <div className="mt-0.5 text-slate-300">
+                          {githubStatusQuery.data?.username
+                            ? `Linked as @${githubStatusQuery.data.username}. `
+                            : "GitHub is linked. "}
+                          Pushes to your repo (auto-forks if you don&apos;t own it, or creates a new private repo for local repos).
+                        </div>
+                      </div>
+                      <div className="flex gap-2">
+                        <button
+                          disabled={githubBusy}
+                          onClick={() => handlePushToGitHub(detail.task.id)}
+                          className="rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                        >
+                          {githubBusy ? "Updating GitHub..." : "Yes, Update GitHub"}
+                        </button>
+                        <button
+                          onClick={() => {
+                            setGithubPromptOpen(false);
+                            setDismissedGithubPrompt({ ...dismissedGithubPrompt, [detail.task.id]: true });
+                          }}
+                          className="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300 hover:bg-slate-800"
+                        >
+                          Not Now
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      <div>
+                        <div className="text-sm font-semibold text-white">
+                          Link GitHub to push these changes
+                        </div>
+                        <div className="mt-0.5 text-slate-300">
+                          You haven&apos;t linked your GitHub account yet. Paste your Personal Access Token (PAT) below — it will be encrypted and saved to Workspace Settings.
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="password"
+                          value={inlineGithubToken}
+                          onChange={(e) => setInlineGithubToken(e.target.value)}
+                          placeholder="ghp_... or github_pat_..."
+                          className="min-w-[260px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                        />
+                        <button
+                          disabled={githubBusy || !inlineGithubToken.trim()}
+                          onClick={() => handlePushToGitHub(detail.task.id, inlineGithubToken)}
+                          className="rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                        >
+                          {githubBusy ? "Linking & Pushing..." : "Save Token & Update GitHub"}
+                        </button>
+                        <button
+                          onClick={() => setView("settings")}
+                          className="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300 hover:bg-slate-800"
+                        >
+                          Open Settings
+                        </button>
+                        <button
+                          onClick={() => {
+                            setGithubPromptOpen(false);
+                            setDismissedGithubPrompt({ ...dismissedGithubPrompt, [detail.task.id]: true });
+                          }}
+                          className="rounded-lg px-2 py-1.5 text-slate-400 hover:text-white"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
             {/* React Flow graph */}
             <WorkflowGraph checkpoints={detail.checkpoints || []} currentStage={detail.task.current_stage} />
@@ -1111,6 +1401,28 @@ export default function HomePage() {
               </div>
 
               <div className="border-t border-slate-800 pt-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs">
+                  <div className="flex items-center gap-2">
+                    <GitPullRequest className="h-4 w-4 text-indigo-400" />
+                    <span className="font-medium text-slate-200">GitHub Link:</span>
+                    {githubStatusQuery.data?.linked ? (
+                      <span className="rounded-full border border-emerald-700 bg-emerald-950 px-2 py-0.5 text-emerald-300">
+                        Linked as @{githubStatusQuery.data.username}
+                      </span>
+                    ) : workspaceQuery.data?.has_github_token ? (
+                      <span className="rounded-full border border-amber-700 bg-amber-950 px-2 py-0.5 text-amber-300">
+                        Token saved ({githubStatusQuery.data?.error ? "invalid/expired" : "checking..."})
+                      </span>
+                    ) : (
+                      <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-slate-400">
+                        Not linked
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-slate-400">
+                    When linked, DevFlow asks to update your GitHub after every approved task.
+                  </span>
+                </div>
                 <div className="flex items-center gap-2 text-xs text-amber-300">
                   <AlertTriangle className="h-3.5 w-3.5" /> Leave blank to keep existing encrypted key.
                 </div>

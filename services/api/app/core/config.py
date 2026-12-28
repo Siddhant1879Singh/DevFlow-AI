@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     # Optional server-level provider keys (workspace keys take precedence)
     openai_api_key: str | None = None
     anthropic_api_key: str | None = None
+    gemini_api_key: str | None = None
     github_token: str | None = None
 
     # LangFuse observability (optional)

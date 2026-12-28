@@ -67,20 +67,37 @@ class LLMGateway:
         self,
         openai_api_key: str | None = None,
         anthropic_api_key: str | None = None,
+        gemini_api_key: str | None = None,
         trace=None,
     ) -> None:
         settings = get_settings()
         self.openai_api_key = openai_api_key or settings.openai_api_key
         self.anthropic_api_key = anthropic_api_key or settings.anthropic_api_key
+        self.gemini_api_key = gemini_api_key or settings.gemini_api_key
         self.timeout = settings.llm_timeout_seconds
         self.trace = trace
         self.tracer = get_tracer()
 
-    def _resolve_api_key(self, model: str) -> str:
+    def _is_ollama_model(self, model: str) -> bool:
         low = model.lower()
+        return low.startswith("ollama/") or low.startswith("ollama_chat/")
+
+    def _is_gemini_model(self, model: str) -> bool:
+        low = model.lower()
+        return low.startswith("gemini/") or "gemini" in low
+
+    def _resolve_api_key(self, model: str) -> str | None:
+        if self._is_ollama_model(model):
+            return None
+        low = model.lower()
+        if self._is_gemini_model(model):
+            if not self.gemini_api_key:
+                raise LLMConfigurationError(
+                    f"Gemini API key is not configured for model '{model}'. Set GEMINI_API_KEY in services/api/.env."
+                )
+            return self.gemini_api_key
         if low.startswith("anthropic/") or "claude" in low:
             if not self.anthropic_api_key:
-                # Fall back to OpenAI only if user did not configure Anthropic? Better: fail clearly.
                 raise LLMConfigurationError(
                     f"Anthropic API key is not configured for model '{model}'. Add it in Workspace Settings."
                 )
@@ -101,6 +118,7 @@ class LLMGateway:
         response_schema: type[T],
         temperature: float = 0.1,
     ) -> LLMCallResult:
+        is_ollama = self._is_ollama_model(model)
         api_key = self._resolve_api_key(model)
         schema_json = json.dumps(response_schema.model_json_schema(), indent=2)
         enforced_system = (
@@ -111,25 +129,97 @@ class LLMGateway:
             f"{schema_json}"
         )
 
+        import os
         import litellm
 
+        litellm.drop_params = True
+
+        kwargs: dict = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": enforced_system},
+                {"role": "user", "content": user_prompt},
+            ],
+            "timeout": self.timeout,
+            "response_format": {"type": "json_object"} if not model.startswith("anthropic/") else None,
+        }
+        if not self._is_gemini_model(model):
+            kwargs["temperature"] = temperature
+        if is_ollama:
+            kwargs["api_base"] = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+            kwargs["timeout"] = max(self.timeout, 180)
+            kwargs["format"] = "json"
+            kwargs["response_format"] = {"type": "json_object"}
+        else:
+            kwargs["api_key"] = api_key
+
+        def _call_with_retry(call_kwargs: dict, span_name: str):
+            max_attempts = 4  # 1 initial + 3 retries on transient 503/429/timeout
+            last_exc: Exception | None = None
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    with self.tracer.span(self.trace, name=span_name, input_data={"model": model, "attempt": attempt}):
+                        return litellm.completion(**call_kwargs)
+                except Exception as exc:
+                    last_exc = exc
+                    msg = str(exc).lower()
+                    is_transient = any(
+                        tok in msg
+                        for tok in (
+                            "503",
+                            "429",
+                            "unavailable",
+                            "high demand",
+                            "overloaded",
+                            "rate limit",
+                            "rate_limit",
+                            "timeout",
+                            "timed out",
+                            "connection reset",
+                            "temporarily",
+                        )
+                    )
+                    if not is_transient or attempt >= max_attempts:
+                        raise
+                    delay = 2 ** attempt  # 2s, 4s, 8s
+                    logger.warning(
+                        "llm_transient_retry",
+                        role=role,
+                        model=model,
+                        attempt=attempt,
+                        delay_seconds=delay,
+                        error=str(exc)[:200],
+                    )
+                    time.sleep(delay)
+            raise last_exc  # pragma: no cover
+
         start = time.monotonic()
-        with self.tracer.span(self.trace, name=f"llm.{role}", input_data={"model": model}):
-            response = litellm.completion(
-                model=model,
-                messages=[
-                    {"role": "system", "content": enforced_system},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=temperature,
-                api_key=api_key,
-                timeout=self.timeout,
-                response_format={"type": "json_object"} if not model.startswith("anthropic/") else None,
-            )
+        response = _call_with_retry(kwargs, f"llm.{role}")
         latency_ms = int((time.monotonic() - start) * 1000)
         raw_content = response.choices[0].message.content or "{}"
         json_str = _extract_json_block(raw_content)
-        parsed = response_schema.model_validate_json(json_str)
+        try:
+            parsed = response_schema.model_validate_json(json_str)
+        except Exception as exc:
+            # One automatic retry with the validation error for smaller local models
+            retry_kwargs = dict(kwargs)
+            retry_kwargs["messages"] = [
+                *kwargs["messages"],
+                {"role": "assistant", "content": raw_content},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Your previous output was not valid JSON matching the required schema. "
+                        f"Error: {exc}\n"
+                        "Return ONLY a single valid JSON object matching the schema. Do not output markdown or code."
+                    ),
+                },
+            ]
+            response = _call_with_retry(retry_kwargs, f"llm.{role}.retry")
+            latency_ms = int((time.monotonic() - start) * 1000)
+            raw_content = response.choices[0].message.content or "{}"
+            json_str = _extract_json_block(raw_content)
+            parsed = response_schema.model_validate_json(json_str)
 
         usage = getattr(response, "usage", None)
         prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)

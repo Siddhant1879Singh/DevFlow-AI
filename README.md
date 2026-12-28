@@ -10,16 +10,25 @@ DevFlow AI is a production-oriented monorepo that takes a repository (GitHub or 
 
 - **`apps/web/`**: Next.js 14 (App Router, strict TypeScript, Tailwind CSS) developer dashboard featuring:
   - Real authentication & workspace settings (encrypted per-workspace OpenAI, Anthropic, and GitHub credentials)
-  - Repository onboarding & indexing
-  - Task creation & supervised/autonomous execution modes
+  - Repository onboarding, indexing, file browser (`RepoBrowser`), and one-click **Scan for Errors** (`POST /repositories/{id}/scan`)
+  - Task creation & supervised/autonomous execution modes with acceptance criteria
   - Real-time **React Flow** workflow graph driven by backend checkpoints
-  - Side-by-side / unified diff viewer, sandbox test output, repair attempt history
+  - Side-by-side / unified diff viewer, authenticated patch download (`devflow-<id>.patch`), sandbox test output, and repair attempt history
   - Independent code review findings with deterministic critical-severity blocking & waiver flow
   - **Recharts** analytics computed strictly from persisted database metrics
 - **`services/api/`**: FastAPI + Pydantic v2 + SQLAlchemy 2.x + Alembic + **LangGraph** state machine + **LiteLLM** multi-provider gateway + **SandboxRunner** (Docker isolation with restricted local fallback) + **GitHub REST API** integration + structured JSON logging with secret redaction + optional **LangFuse** tracing.
-- **`benchmarks/`**: Real runnable sample repository fixture (`sample_repo`) with a real pagination off-by-one bug and test suite.
+- **`benchmarks/`**: Runnable sample repository fixtures and benchmark suite definition ([`tasks.json`](benchmarks/tasks.json)).
 - **`infra/docker/` & `docker-compose.yml`**: Full PostgreSQL + Redis + API + Web stack.
 - **`.github/workflows/ci.yml`**: Automated backend `pytest` + frontend `next build` CI.
+
+## Benchmarks
+
+| Benchmark | Difficulty | Modules | Tests | What It Tests |
+| --- | --- | --- | --- | --- |
+| [`benchmarks/sample_repo`](benchmarks/sample_repo) | Easy | 2 files | 2 tests | Single-line pagination off-by-one bug (`paginate()`) |
+| [`benchmarks/order_service`](benchmarks/order_service) | Medium | 6 files | 9 tests (5 passing, 4 failing) | Multi-file bugfix across `inventory.py` (stock boundary), `discounts.py` (`max_discount` cap & fixed discount clamping), and `pricing.py` (post-discount shipping threshold) |
+
+You can connect either directory as a **Local Git Repository** in the dashboard using `pytest -q`, run **Scan for Errors** to verify detection, and submit the matching task from [`benchmarks/tasks.json`](benchmarks/tasks.json).
 
 ## Quick Start (Local Development)
 
@@ -38,7 +47,7 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:3000`, create an account, configure your OpenAI / Anthropic / GitHub keys in **Settings**, connect a repository (e.g., `benchmarks/sample_repo`), and submit your first task.
+Open `http://localhost:3000`, create an account, configure your OpenAI / Anthropic / GitHub keys in **Settings**, connect a repository (e.g., `benchmarks/order_service`), and submit your first task.
 
 ### Docker Compose (Production-style Stack)
 ```bash

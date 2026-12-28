@@ -870,19 +870,30 @@ class DevFlowWorkflowEngine:
         builder.add_node("code_review", node_code_review)
         builder.add_node("quality_gates", node_quality_gates)
 
-        if resume_from == "code_implementation":
-            builder.add_edge(START, "code_implementation")
-        else:
-            builder.add_edge(START, "task_intake")
-            builder.add_edge("task_intake", "issue_analysis")
-            builder.add_edge("issue_analysis", "repo_inspection")
-            builder.add_edge("repo_inspection", "planning")
-            builder.add_conditional_edges(
-                "planning",
-                route_after_planning,
-                {"code_implementation": "code_implementation", END: END},
-            )
+        resumable_nodes = {
+            "task_intake",
+            "issue_analysis",
+            "repo_inspection",
+            "planning",
+            "code_implementation",
+            "test_generation",
+            "sandbox_execution",
+            "repair",
+            "code_review",
+            "quality_gates",
+        }
+        entry_node = resume_from if resume_from in resumable_nodes else "task_intake"
+        builder.add_edge(START, entry_node)
 
+        # Always wire forward transitions so any resumed node continues through the rest of the graph
+        builder.add_edge("task_intake", "issue_analysis")
+        builder.add_edge("issue_analysis", "repo_inspection")
+        builder.add_edge("repo_inspection", "planning")
+        builder.add_conditional_edges(
+            "planning",
+            route_after_planning,
+            {"code_implementation": "code_implementation", END: END},
+        )
         builder.add_edge("code_implementation", "test_generation")
         builder.add_edge("test_generation", "sandbox_execution")
         builder.add_conditional_edges(

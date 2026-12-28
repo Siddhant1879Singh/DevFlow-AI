@@ -59,11 +59,11 @@ from app.schemas import (
     WorkspaceResponse,
     WorkspaceUpdateRequest,
 )
-from app.security.policy import SecurityPolicyError, validate_branch_name
+from app.security.policy import SecurityPolicyError, resolve_safe_path, validate_branch_name
 from app.services.audit import write_audit_log
 from app.services.quality_gates import evaluate_quality_gates
 from app.services.repo_intelligence import RepoIndexer
-from app.tools.workspace import create_branch_and_commit, push_branch_to_github
+from app.tools.workspace import create_branch_and_commit, prepare_task_workspace, push_branch_to_github
 from app.workflows.runner import WORKFLOW_STAGES, dispatch_workflow
 
 api_router = APIRouter()
@@ -264,6 +264,27 @@ def update_current_workspace(
     return _workspace_to_response(ws)
 
 
+@api_router.get("/github/status")
+def github_link_status(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    ws = get_default_workspace(current_user, db)
+    token = decrypt_secret(ws.github_token_enc) or get_settings().github_token
+    if not token:
+        return {"linked": False, "username": None, "avatar_url": None, "error": None}
+    try:
+        user_data = GitHubClient(token).get_authenticated_user()
+        return {
+            "linked": True,
+            "username": user_data.get("login"),
+            "avatar_url": user_data.get("avatar_url"),
+            "error": None,
+        }
+    except Exception as exc:
+        return {"linked": False, "username": None, "avatar_url": None, "error": str(exc)}
+
+
 # ==================== REPOSITORIES ====================
 @api_router.get("/repositories", response_model=list[RepositoryResponse])
 def list_repositories(
@@ -299,6 +320,10 @@ def connect_repository(
         index_summary = {k: v for k, v in idx.items() if k != "symbols"}
         last_indexed_at = _utcnow()
     elif payload.source_type == "github":
+        if payload.github_full_name is not None:
+            payload.github_full_name = payload.github_full_name.strip().strip("/")
+        if payload.remote_url is not None:
+            payload.remote_url = payload.remote_url.strip()
         if not payload.remote_url and not payload.github_full_name:
             raise HTTPException(status_code=400, detail="remote_url or github_full_name is required for GitHub repos.")
         remote_url = payload.remote_url or f"https://github.com/{payload.github_full_name}.git"
@@ -415,6 +440,188 @@ def search_repository(
         return {"query": q, "results": []}
     results = RepoIndexer(repo.local_path).search_text(q)
     return {"query": q, "results": results}
+
+
+_SKIP_TREE_DIRS = {".git", "node_modules", "__pycache__", ".next", ".venv", "venv", "dist", "build", ".pytest_cache"}
+
+
+@api_router.get("/repositories/{repo_id}/tree")
+def get_repository_tree(
+    repo_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    ws = get_default_workspace(current_user, db)
+    repo = db.query(Repository).filter(Repository.id == repo_id, Repository.workspace_id == ws.id).first()
+    if not repo:
+        raise HTTPException(status_code=404, detail="Repository not found.")
+
+    if repo.source_type == "local" and repo.local_path:
+        root = Path(repo.local_path).resolve()
+        if not root.exists() or not root.is_dir():
+            raise HTTPException(status_code=404, detail="Local repository directory not found.")
+        entries: list[dict[str, Any]] = []
+        for p in sorted(root.rglob("*"), key=lambda x: x.as_posix().lower()):
+            rel_parts = p.relative_to(root).parts
+            if any(part in _SKIP_TREE_DIRS for part in rel_parts):
+                continue
+            rel = p.relative_to(root).as_posix()
+            entries.append(
+                {
+                    "path": rel,
+                    "type": "dir" if p.is_dir() else "file",
+                    "size": p.stat().st_size if p.is_file() else None,
+                }
+            )
+            if len(entries) >= 1000:
+                break
+        return {"repository_id": repo.id, "branch": repo.default_branch, "entries": entries}
+
+    if repo.source_type == "github" and repo.github_full_name:
+        token = decrypt_secret(ws.github_token_enc) or get_settings().github_token
+        try:
+            entries = GitHubClient(token).get_tree(repo.github_full_name.strip().strip("/"), repo.default_branch)
+            return {"repository_id": repo.id, "branch": repo.default_branch, "entries": entries}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Failed to load GitHub file tree: {exc}") from exc
+
+    return {"repository_id": repo.id, "branch": repo.default_branch, "entries": []}
+
+
+@api_router.get("/repositories/{repo_id}/file")
+def get_repository_file(
+    repo_id: str,
+    path: str = Query(min_length=1, max_length=500),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    ws = get_default_workspace(current_user, db)
+    repo = db.query(Repository).filter(Repository.id == repo_id, Repository.workspace_id == ws.id).first()
+    if not repo:
+        raise HTTPException(status_code=404, detail="Repository not found.")
+
+    if repo.source_type == "local" and repo.local_path:
+        try:
+            target = resolve_safe_path(repo.local_path, path)
+        except SecurityPolicyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not target.exists() or not target.is_file():
+            raise HTTPException(status_code=404, detail=f"File not found: {path}")
+        if target.stat().st_size > 1_000_000:
+            raise HTTPException(status_code=413, detail="File is too large to preview (>1 MB).")
+        return {
+            "path": path.replace("\\", "/"),
+            "content": target.read_text(encoding="utf-8", errors="replace"),
+            "size": target.stat().st_size,
+        }
+
+    if repo.source_type == "github" and repo.github_full_name:
+        token = decrypt_secret(ws.github_token_enc) or get_settings().github_token
+        try:
+            return GitHubClient(token).get_file_content(
+                repo.github_full_name.strip().strip("/"),
+                path.strip("/"),
+                repo.default_branch,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Failed to load GitHub file: {exc}") from exc
+
+    raise HTTPException(status_code=400, detail="Unsupported repository source type.")
+
+
+@api_router.post("/repositories/{repo_id}/scan")
+def scan_repository_errors(
+    repo_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Run the repo's test/lint command in SandboxRunner without needing a task or LLM key."""
+    from app.sandbox.runner import SandboxRunner
+
+    ws = get_default_workspace(current_user, db)
+    repo = db.query(Repository).filter(Repository.id == repo_id, Repository.workspace_id == ws.id).first()
+    if not repo:
+        raise HTTPException(status_code=404, detail="Repository not found.")
+
+    settings = get_settings()
+    scan_dir = Path(settings.artifacts_root) / "scans" / repo.id
+    github_token = decrypt_secret(ws.github_token_enc) or settings.github_token
+    try:
+        prepare_task_workspace(
+            source_type=repo.source_type,
+            target_dir=scan_dir,
+            local_path=repo.local_path,
+            remote_url=repo.remote_url,
+            base_branch=repo.default_branch,
+            github_token=github_token,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Failed to prepare repository for scan: {exc}") from exc
+
+    # Refresh detected test framework if not already indexed
+    test_framework = repo.test_framework
+    if not test_framework:
+        idx = RepoIndexer(scan_dir).build_index()
+        repo.primary_language = idx.get("primary_language")
+        repo.framework = idx.get("framework")
+        repo.test_framework = idx.get("test_framework")
+        repo.index_summary = {k: v for k, v in idx.items() if k != "symbols"}
+        repo.last_indexed_at = _utcnow()
+        test_framework = repo.test_framework
+        db.commit()
+
+    test_cmd = repo.config.test_command if repo.config and repo.config.test_command else None
+    if not test_cmd:
+        test_cmd = "npm test" if test_framework in {"vitest", "jest"} else "pytest -q"
+
+    runner = SandboxRunner()
+    try:
+        res = runner.run_command(scan_dir, test_cmd)
+    except SecurityPolicyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    lint_result = None
+    lint_cmd = repo.config.lint_command if repo.config and repo.config.lint_command else None
+    if lint_cmd:
+        try:
+            lr = runner.run_command(scan_dir, lint_cmd)
+            lint_result = {
+                "command": lr.command,
+                "passed": lr.passed,
+                "exit_code": lr.exit_code,
+                "stdout": lr.stdout,
+                "stderr": lr.stderr,
+                "duration_ms": lr.duration_ms,
+            }
+        except SecurityPolicyError:
+            lint_result = None
+
+    has_errors = (not res.passed) or (lint_result is not None and not lint_result["passed"])
+    if not has_errors:
+        summary = f"All checks passed ({res.tests_passed} passed, 0 failed)."
+    else:
+        summary = (
+            f"Detected errors with `{res.command}` (exit {res.exit_code}: "
+            f"{res.tests_passed} passed, {res.tests_failed} failed, category={res.failure_category or 'error'})."
+        )
+
+    return {
+        "repository_id": repo.id,
+        "repository_name": repo.name,
+        "command": res.command,
+        "sandbox_mode": res.sandbox_mode,
+        "passed": not has_errors,
+        "exit_code": res.exit_code,
+        "tests_passed": res.tests_passed,
+        "tests_failed": res.tests_failed,
+        "tests_skipped": res.tests_skipped,
+        "failure_category": res.failure_category,
+        "duration_ms": res.duration_ms,
+        "stdout": res.stdout,
+        "stderr": res.stderr,
+        "lint_result": lint_result,
+        "summary": summary,
+    }
 
 
 # ==================== TASKS ====================
@@ -759,6 +966,46 @@ def start_task(
     return {"status": "queued", "task_id": task.id, "run_id": run.id}
 
 
+@api_router.post("/tasks/{task_id}/resume")
+def resume_task(
+    task_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Resume a failed/cancelled task from its last failed stage, preserving all prior checkpoints."""
+    ws = get_default_workspace(current_user, db)
+    task = db.query(Task).filter(Task.id == task_id, Task.workspace_id == ws.id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    run = (
+        db.query(ExecutionRun)
+        .filter(ExecutionRun.task_id == task.id)
+        .order_by(ExecutionRun.run_number.desc())
+        .first()
+    )
+    if not run:
+        raise HTTPException(status_code=400, detail="No execution run found to resume.")
+
+    stage = run.current_stage or task.current_stage or "task_intake"
+    # If the workspace folder was deleted or intake never completed, start from task_intake
+    if stage == "task_intake" or not run.workspace_path or not Path(run.workspace_path).exists():
+        stage = "task_intake"
+    elif stage == "plan_approval":
+        stage = "code_implementation"
+    elif stage == "final_approval":
+        stage = "quality_gates"
+
+    run.status = "running"
+    run.error_message = None
+    run.cancel_requested = False
+    task.status = "running"
+    task.error_message = None
+    db.commit()
+    write_audit_log(db, "task.resume", "task", task.id, ws.id, current_user.id, {"resume_from": stage})
+    dispatch_workflow(task.id, run.id, resume_from=stage)
+    return {"status": "resumed", "task_id": task.id, "run_id": run.id, "resume_from": stage}
+
+
 @api_router.post("/tasks/{task_id}/cancel")
 def cancel_task(
     task_id: str,
@@ -1002,21 +1249,48 @@ def create_pull_request(
             protected_branches=protected,
         )
         task.working_branch = branch_name
+        token = decrypt_secret(ws.github_token_enc) or get_settings().github_token
         if repo.source_type == "github" and repo.github_full_name:
-            token = decrypt_secret(ws.github_token_enc) or get_settings().github_token
             if not token:
                 raise ValueError("GitHub token not configured in Workspace Settings; local commit preserved.")
-            remote_url = repo.remote_url or f"https://github.com/{repo.github_full_name}.git"
+            gh = GitHubClient(token)
+            user_data = gh.get_authenticated_user()
+            user_login = user_data["login"]
+
+            target_full_name = repo.github_full_name.strip().strip("/")
+            repo_meta = gh.try_get_repository(target_full_name)
+            can_push = bool(
+                repo_meta
+                and (
+                    (repo_meta.get("owner") or {}).get("login", "").lower() == user_login.lower()
+                    or (repo_meta.get("permissions") or {}).get("push", False)
+                )
+            )
+            if not can_push:
+                repo_name = target_full_name.split("/")[-1]
+                fork_full_name = f"{user_login}/{repo_name}"
+                if gh.try_get_repository(fork_full_name) is None:
+                    if repo_meta is not None:
+                        gh.fork_repository(target_full_name)
+                    else:
+                        gh.create_repository(
+                            repo_name,
+                            private=True,
+                            description=f"Created automatically by DevFlow AI for task: {task.title[:120]}",
+                        )
+                    gh.wait_for_repository(fork_full_name)
+                target_full_name = fork_full_name
+
+            target_remote_url = f"https://github.com/{target_full_name}.git"
             push_branch_to_github(
                 Path(run.workspace_path),
-                remote_url=remote_url,
+                remote_url=target_remote_url,
                 branch_name=branch_name,
                 github_token=token,
                 protected_branches=protected,
             )
-            gh = GitHubClient(token)
             pr_data = gh.create_pull_request(
-                repo.github_full_name,
+                target_full_name,
                 title=title,
                 body=body,
                 head_branch=branch_name,
@@ -1025,6 +1299,28 @@ def create_pull_request(
             pr_url = pr_data.get("html_url")
             pr_number = pr_data.get("number")
             status_str = "open"
+        elif repo.source_type == "local" and token:
+            gh = GitHubClient(token)
+            user_login = gh.get_authenticated_user()["login"]
+            slug_name = re.sub(r"[^a-zA-Z0-9._-]+", "-", repo.name.strip()).strip("-") or f"devflow-{task.id[:8]}"
+            target_full_name = f"{user_login}/{slug_name}"
+            if gh.try_get_repository(target_full_name) is None:
+                gh.create_repository(
+                    slug_name,
+                    private=True,
+                    description=f"Created automatically by DevFlow AI from local repo '{repo.name}'.",
+                )
+                gh.wait_for_repository(target_full_name)
+            target_remote_url = f"https://github.com/{target_full_name}.git"
+            push_branch_to_github(
+                Path(run.workspace_path),
+                remote_url=target_remote_url,
+                branch_name=branch_name,
+                github_token=token,
+                protected_branches=protected,
+            )
+            pr_url = f"https://github.com/{target_full_name}/tree/{branch_name}"
+            status_str = "branch_pushed"
     except Exception as exc:
         err_msg = str(exc)
         status_str = "failed_preserved_locally"

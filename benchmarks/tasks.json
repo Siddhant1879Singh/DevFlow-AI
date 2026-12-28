@@ -3,6 +3,7 @@
   "cases": [
     {
       "id": "bugfix-pagination-off-by-one",
+      "difficulty": "easy",
       "repo_path": "benchmarks/sample_repo",
       "task_type": "bug_fix",
       "title": "Fix off-by-one error in paginate()",
@@ -11,6 +12,22 @@
       "acceptance_criteria": [
         "page=1 returns the first page_size items starting at index 0",
         "page=2 returns the next slice without gaps or overlap"
+      ]
+    },
+    {
+      "id": "bugfix-order-service-multi-module",
+      "difficulty": "medium",
+      "repo_path": "benchmarks/order_service",
+      "task_type": "bug_fix",
+      "title": "Fix 4 failing tests in order-service",
+      "description": "Fix inventory boundary, coupon capping/clamping, and post-discount shipping threshold bugs across inventory.py, discounts.py, and pricing.py without breaking existing interfaces or passing tests.",
+      "test_command": "pytest -q",
+      "acceptance_criteria": [
+        "Inventory.can_fulfill() allows purchasing the exact remaining stock (available == qty) and reduces stock to 0 on reserve()",
+        "calculate_discount() caps percentage discounts at coupon.max_discount when max_discount is not None",
+        "calculate_discount() clamps fixed discounts to at most subtotal so totals cannot go negative",
+        "calculate_order_summary() checks FREE_SHIPPING_THRESHOLD against taxable_amount (post-discount) instead of subtotal",
+        "All 9 tests in test_order_service.py pass with pytest -q and existing public interfaces remain unchanged"
       ]
     }
   ]

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -118,6 +120,15 @@ class WorkspaceTools:
         )
 
 
+def _force_remove_readonly(func, path, _exc_info) -> None:
+    """Clear read-only bit (common on Windows .git pack files) and retry removal."""
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except OSError:
+        pass
+
+
 def prepare_task_workspace(
     source_type: str,
     target_dir: Path,
@@ -128,7 +139,7 @@ def prepare_task_workspace(
 ) -> Path:
     """Clone/copy repository into an isolated per-task workspace directory."""
     if target_dir.exists():
-        shutil.rmtree(target_dir, ignore_errors=True)
+        shutil.rmtree(target_dir, onerror=_force_remove_readonly)
     target_dir.mkdir(parents=True, exist_ok=True)
 
     if source_type == "local":
